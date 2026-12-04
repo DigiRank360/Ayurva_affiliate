@@ -354,6 +354,40 @@ function AffiliatePortal() {
     return () => window.clearTimeout(timer)
   }, [token, refresh])
 
+  useEffect(() => {
+    if (!token || !hasAffiliateAccess || !['Overview', 'Activity', 'Earnings & payouts'].includes(activePage)) return undefined
+    let active = true
+    let inFlight = false
+    const updateRewards = async () => {
+      if (inFlight || document.visibilityState === 'hidden') return
+      inFlight = true
+      const requests = [['dashboard', api.getAffiliateDashboard()]]
+      if (activePage === 'Activity') requests.push(['activity', api.getAffiliateActivity(activityPage)])
+      const results = await Promise.allSettled(requests.map(([, request]) => request))
+      if (active) {
+        results.forEach((result, index) => {
+          const [key] = requests[index]
+          if (result.status === 'fulfilled') {
+            if (key === 'dashboard') setDashboard(result.value)
+            else setActivity(result.value)
+            setSectionErrors((previous) => ({ ...previous, [key]: undefined }))
+          } else {
+            setSectionErrors((previous) => ({ ...previous, [key]: result.reason.message }))
+          }
+        })
+      }
+      inFlight = false
+    }
+    void updateRewards()
+    const interval = window.setInterval(updateRewards, 15000)
+    document.addEventListener('visibilitychange', updateRewards)
+    return () => {
+      active = false
+      window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', updateRewards)
+    }
+  }, [token, hasAffiliateAccess, activePage, activityPage])
+
   const sendAffiliateOtp = async (phone, requireExisting = false) => {
     setBusy(true)
     setLoginError('')
@@ -781,13 +815,15 @@ function AffiliatePortal() {
 
   const renderActivity = () => <section className="affiliate-card"><div className="affiliate-card-title"><div><h2>Referral activity</h2><p>Paginated event records returned by the affiliate API</p></div><RefreshCw size={18} /></div>
     {sectionErrors.activity && <p className="affiliate-error" role="alert">{sectionErrors.activity}</p>}
-    {activity?.events?.length ? <div className="affiliate-table-wrap"><table className="affiliate-table"><thead><tr><th>EVENT</th><th>STATUS</th><th>REASON</th><th>DATE</th></tr></thead><tbody>{activity.events.map((event) => <tr key={event._id}><td>{event.eventType?.replaceAll('_', ' ') || '—'}</td><td><span className={statusClass(event.status)}>{event.status || '—'}</span></td><td>{event.reasonCode?.replaceAll('_', ' ') || '—'}</td><td>{dateLabel(event.eventAt || event.createdAt)}</td></tr>)}</tbody></table></div> : <p className="affiliate-empty">No activity events have been recorded.</p>}
+    <p className="affiliate-inline-hint">Eligible video rewards appear in the pending wallet until admin review. Guest views are recorded but do not earn rewards.</p>
+    {activity?.events?.length ? <div className="affiliate-table-wrap"><table className="affiliate-table"><thead><tr><th>EVENT</th><th>STATUS</th><th>AMOUNT</th><th>REASON</th><th>DATE</th></tr></thead><tbody>{activity.events.map((event) => <tr key={event._id}><td>{event.eventType?.replaceAll('_', ' ') || '—'}</td><td><span className={statusClass(event.status)}>{event.status || '—'}</span></td><td>{money(event.rewardAmount)}</td><td>{event.reasonCode?.replaceAll('_', ' ') || (event.eventType === 'VIDEO_COMPLETE' && event.videoCampaign && !event.visitorUser ? 'PHONE VERIFICATION REQUIRED' : '—')}</td><td>{dateLabel(event.eventAt || event.createdAt)}</td></tr>)}</tbody></table></div> : <p className="affiliate-empty">No activity events have been recorded.</p>}
     <div className="affiliate-pagination"><span>Page {activity?.page || activityPage} of {Math.max(1, Math.ceil((activity?.total || 0) / (activity?.limit || 25)))} · {activity?.total || 0} total events</span><div><button className="affiliate-secondary" disabled={busy || (activity?.page || activityPage) <= 1} onClick={() => loadActivityPage((activity?.page || activityPage) - 1)}>Previous</button><button className="affiliate-secondary" disabled={busy || (activity?.page || activityPage) >= Math.ceil((activity?.total || 0) / (activity?.limit || 25))} onClick={() => loadActivityPage((activity?.page || activityPage) + 1)}>Next</button></div></div>
   </section>
 
   const renderEarnings = () => <div className="affiliate-content-grid">
-    <section className="affiliate-card"><div className="affiliate-card-title"><div><h2>Earnings wallet</h2><p>All balances are returned in integer minor units by the ledger.</p></div><Wallet size={18} /></div>
-      <div className="affiliate-wallet-grid">{[['Pending', 'pending'], ['Approved', 'approved'], ['Available', 'available'], ['On hold', 'onHold'], ['Reserved', 'reserved'], ['Paid lifetime', 'paidLifetime']].map(([label, key]) => <div key={key}><span>{label}</span><strong>{minorMoney(dashboard?.earnings?.[key], dashboard?.earnings?.currency)}</strong></div>)}</div>
+    <section className="affiliate-card"><div className="affiliate-card-title"><div><h2>Earnings wallet</h2><p>Eligible video rewards appear in Pending until admin review.</p></div><Wallet size={18} /></div>
+      {sectionErrors.dashboard && <p className="affiliate-error" role="alert">{sectionErrors.dashboard}</p>}
+      <div className="affiliate-wallet-grid">{[['Pending', 'pending'], ['Approved', 'approved'], ['Available', 'available'], ['On hold', 'onHold'], ['Reserved', 'reserved'], ['Paid lifetime', 'paidLifetime']].map(([label, key]) => <div key={key}><span>{label}</span><strong>{dashboard?.earnings ? minorMoney(dashboard.earnings[key], dashboard.earnings.currency) : '—'}</strong></div>)}</div>
       <h3 className="affiliate-subheading">Payout method</h3>
       {payoutMethod ? <div className="affiliate-method-status"><strong>{payoutMethod.method} · ending {payoutMethod.destinationLastFour || '—'}</strong><span className={statusClass(payoutMethod.status)}>{payoutMethod.status}</span><small>{payoutMethod.holderName} · Never display or share your complete account details.</small></div>
         : <p className="affiliate-empty">No payout method is on file.</p>}
@@ -795,16 +831,16 @@ function AffiliatePortal() {
       <form className="affiliate-form affiliate-form-grid" onSubmit={savePayoutMethod}>
         <h3 className="affiliate-subheading affiliate-form-wide">Add or update payout method</h3>
         <label>Method<select value={payoutForm.method} onChange={(event) => setPayoutForm({ ...payoutForm, method: event.target.value })}><option value="UPI">UPI</option><option value="BANK">Bank account</option></select></label>
-        <label>Account holder name<input required value={payoutForm.holderName} onChange={(event) => setPayoutForm({ ...payoutForm, holderName: event.target.value })} /></label>
-        {payoutForm.method === 'UPI' ? <label className="affiliate-form-wide">UPI ID<input required value={payoutForm.upiId} onChange={(event) => setPayoutForm({ ...payoutForm, upiId: event.target.value })} autoComplete="off" /></label>
-          : <><label>Account number<input required inputMode="numeric" value={payoutForm.accountNumber} onChange={(event) => setPayoutForm({ ...payoutForm, accountNumber: event.target.value })} autoComplete="off" /></label><label>IFSC code<input required value={payoutForm.ifsc} onChange={(event) => setPayoutForm({ ...payoutForm, ifsc: event.target.value.toUpperCase() })} autoComplete="off" /></label></>}
+        <label>Account holder name<input required placeholder="Enter account holder name" value={payoutForm.holderName} onChange={(event) => setPayoutForm({ ...payoutForm, holderName: event.target.value })} /></label>
+        {payoutForm.method === 'UPI' ? <label className="affiliate-form-wide">UPI ID<input required placeholder="name@bank" value={payoutForm.upiId} onChange={(event) => setPayoutForm({ ...payoutForm, upiId: event.target.value })} autoComplete="off" /></label>
+          : <><label>Account number<input required inputMode="numeric" placeholder="Enter bank account number" value={payoutForm.accountNumber} onChange={(event) => setPayoutForm({ ...payoutForm, accountNumber: event.target.value })} autoComplete="off" /></label><label>IFSC code<input required placeholder="Enter IFSC code" value={payoutForm.ifsc} onChange={(event) => setPayoutForm({ ...payoutForm, ifsc: event.target.value.toUpperCase() })} autoComplete="off" /></label></>}
         <p className="affiliate-inline-hint affiliate-form-wide">Details are encrypted by the backend and displayed in masked form after submission. Method changes are blocked while a payout is in progress.</p>
         <button className="affiliate-secondary affiliate-form-wide" disabled={busy}>{busy ? 'Submitting…' : 'Submit payout method'} <ArrowRight size={15} /></button>
       </form>
     </section>
     <section className="affiliate-card"><div className="affiliate-card-title"><div><h2>Request a payout</h2><p>{settings?.payout ? `Minimum ${money(settings.payout.minimum, settings.payout.currency)} · ${settings.payout.requiresKyc ? 'KYC approval required' : 'KYC not required by current configuration'}` : 'Payout requirements are not currently available.'}</p></div><ArrowDownToLine size={18} /></div>
       <div className="affiliate-available"><span>Available to request</span><strong>{minorMoney(available, dashboard?.earnings?.currency)}</strong></div>
-      <form className="affiliate-form" onSubmit={requestPayout}><label>Amount<input required type="number" step="0.01" min={settings?.payout?.minimum || '0.01'} value={payoutAmount} onChange={(event) => setPayoutAmount(event.target.value)} /></label>
+      <form className="affiliate-form" onSubmit={requestPayout}><label>Amount<input required type="number" step="0.01" min={settings?.payout?.minimum || '0.01'} placeholder="Enter payout amount in INR" value={payoutAmount} onChange={(event) => setPayoutAmount(event.target.value)} /></label>
         <button className="affiliate-primary" disabled={busy || !settings?.enabled || !payoutMethod || payoutMethod.status !== 'VERIFIED'}>{busy ? 'Submitting…' : 'Request payout'} <ArrowRight size={16} /></button>
         {(!payoutMethod || payoutMethod.status !== 'VERIFIED') && <p className="affiliate-inline-hint">A verified bank or UPI method is required before payouts can be requested.</p>}
       </form>
@@ -823,14 +859,14 @@ function AffiliatePortal() {
     </section>
     <section className="affiliate-card"><h2>Submit KYC documents</h2><p className="affiliate-muted">Upload a PAN document and identity document as PDF, JPEG, or PNG (maximum 3 MB each).</p>
       <form className="affiliate-form affiliate-form-grid" onSubmit={submitKyc}>
-        <label>Legal name<input required value={kycForm.legalName} onChange={(event) => setKycForm({ ...kycForm, legalName: event.target.value })} /></label>
+        <label>Legal name<input required placeholder="Enter your legal name" value={kycForm.legalName} onChange={(event) => setKycForm({ ...kycForm, legalName: event.target.value })} /></label>
         <label>Date of birth<input type="date" required value={kycForm.dateOfBirth} onChange={(event) => setKycForm({ ...kycForm, dateOfBirth: event.target.value })} /></label>
-        <label>PAN<input required maxLength={10} value={kycForm.pan} onChange={(event) => setKycForm({ ...kycForm, pan: event.target.value.toUpperCase() })} /></label>
-        <label className="affiliate-form-wide">Address line 1<input required value={kycForm.line1} onChange={(event) => setKycForm({ ...kycForm, line1: event.target.value })} /></label>
-        <label className="affiliate-form-wide">Address line 2<input value={kycForm.line2} onChange={(event) => setKycForm({ ...kycForm, line2: event.target.value })} /></label>
-        <label>City<input required value={kycForm.city} onChange={(event) => setKycForm({ ...kycForm, city: event.target.value })} /></label>
-        <label>State<input required value={kycForm.state} onChange={(event) => setKycForm({ ...kycForm, state: event.target.value })} /></label>
-        <label>Postal code<input required value={kycForm.postalCode} onChange={(event) => setKycForm({ ...kycForm, postalCode: event.target.value })} /></label>
+        <label>PAN<input required maxLength={10} placeholder="Enter 10-character PAN" value={kycForm.pan} onChange={(event) => setKycForm({ ...kycForm, pan: event.target.value.toUpperCase() })} /></label>
+        <label className="affiliate-form-wide">Address line 1<input required placeholder="House number, street and area" value={kycForm.line1} onChange={(event) => setKycForm({ ...kycForm, line1: event.target.value })} /></label>
+        <label className="affiliate-form-wide">Address line 2<input placeholder="Apartment, landmark or locality (optional)" value={kycForm.line2} onChange={(event) => setKycForm({ ...kycForm, line2: event.target.value })} /></label>
+        <label>City<input required placeholder="Enter city" value={kycForm.city} onChange={(event) => setKycForm({ ...kycForm, city: event.target.value })} /></label>
+        <label>State<input required placeholder="Enter state" value={kycForm.state} onChange={(event) => setKycForm({ ...kycForm, state: event.target.value })} /></label>
+        <label>Postal code<input required placeholder="Enter postal code" value={kycForm.postalCode} onChange={(event) => setKycForm({ ...kycForm, postalCode: event.target.value })} /></label>
         <label>PAN document<input required type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" onChange={(event) => setKycDocuments({ ...kycDocuments, panDocument: event.target.files?.[0] || null })} /></label>
         <label>Identity document<input required type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" onChange={(event) => setKycDocuments({ ...kycDocuments, identityDocument: event.target.files?.[0] || null })} /></label>
         <label className="affiliate-check affiliate-form-wide"><input type="checkbox" checked={kycConsent} onChange={(event) => setKycConsent(event.target.checked)} /><span>I consent to KYC and payout privacy processing under version <strong>{settings?.policies?.kycConsentVersion || 'unavailable'}</strong>.</span></label>
@@ -865,7 +901,7 @@ function AffiliatePortal() {
   const renderProfile = () => <section className="affiliate-card"><div className="affiliate-card-title"><div><h2>Partner profile</h2><p>Profile fields are scoped to your account.</p></div><UserRound size={18} /></div>
     <div className="affiliate-profile-summary"><span><small>Account</small><strong>{user?.name || '—'}</strong></span><span><small>Email</small><strong>{user?.email || '—'}</strong></span><span><small>Phone verification</small><strong>{status?.phoneVerifiedAt ? `Verified ${dateLabel(status.phoneVerifiedAt)}` : 'Not verified'}</strong></span><span><small>Date of birth</small><strong>{dateLabel(user?.dateOfBirth)}</strong></span><span><small>Gender</small><strong>{genderOptions.find(({ value }) => value === user?.gender)?.label || '—'}</strong></span><span><small>Affiliate ID</small><strong>{profile?.affiliateId || 'Not enrolled'}</strong></span></div>
     {profile && <><button className="affiliate-secondary" onClick={() => setProfileEdit(!profileEdit)}>{profileEdit ? 'Cancel editing' : 'Edit profile'} <ArrowRight size={15} /></button>{profileEdit && <form className="affiliate-form affiliate-form-grid" onSubmit={saveProfile}>
-      {Object.entries({ legalName: 'Legal name', dateOfBirth: 'Date of birth', address: 'Address', city: 'City', state: 'State', postalCode: 'Postal code' }).map(([key, label]) => <label className={key === 'address' ? 'affiliate-form-wide' : ''} key={key}>{label}<input required value={profileForm[key]} type={key === 'dateOfBirth' ? 'date' : 'text'} onChange={(event) => setProfileForm({ ...profileForm, [key]: event.target.value })} /></label>)}
+      {Object.entries({ legalName: 'Legal name', dateOfBirth: 'Date of birth', address: 'Address', city: 'City', state: 'State', postalCode: 'Postal code' }).map(([key, label]) => <label className={key === 'address' ? 'affiliate-form-wide' : ''} key={key}>{label}<input required value={profileForm[key]} type={key === 'dateOfBirth' ? 'date' : 'text'} placeholder={key === 'dateOfBirth' ? undefined : `Enter ${label.toLowerCase()}`} onChange={(event) => setProfileForm({ ...profileForm, [key]: event.target.value })} /></label>)}
       <button className="affiliate-primary affiliate-form-wide" disabled={busy}>{busy ? 'Saving…' : 'Save profile'} <Check size={16} /></button>
     </form>}</>}
   </section>
